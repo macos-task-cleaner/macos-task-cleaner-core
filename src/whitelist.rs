@@ -1,11 +1,164 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::app::AppTarget;
+
+/// L1 关键底层系统守护进程 Bundle ID 静态列表 (绝对不可被终止或移出保护)
+const CRITICAL_DAEMON_BUNDLE_IDS: &[&str] = &[
+    "com.apple.dock",
+    "com.apple.windowmanager",
+    "com.apple.systemuiserver",
+    "com.apple.controlcenter",
+    "com.apple.notificationcenterui",
+    "com.apple.loginwindow",
+];
+
+/// L1 关键底层系统守护进程名称静态列表 (绝对不可被终止或移出保护)
+const CRITICAL_DAEMON_NAMES: &[&str] = &[
+    "dock",
+    "windowserver",
+    "systemuiserver",
+    "controlcenter",
+    "notificationcenter",
+    "loginwindow",
+];
+
+/// L1 系统核心层预设 Bundle ID 静态小写列表 (含 Finder)
+const L1_BUNDLE_IDS_LOWER: &[&str] = &[
+    "com.apple.finder",
+    "com.apple.dock",
+    "com.apple.windowmanager",
+    "com.apple.systemuiserver",
+    "com.apple.controlcenter",
+    "com.apple.notificationcenterui",
+    "com.apple.loginwindow",
+];
+
+/// L1 系统核心层预设应用名静态小写列表 (含 Finder 及全部关键系统守护进程名称)
+const L1_NAMES_LOWER: &[&str] = &[
+    "finder",
+    "访达",
+    "dock",
+    "windowserver",
+    "systemuiserver",
+    "controlcenter",
+    "notificationcenter",
+    "loginwindow",
+];
+
+/// L2 会话终端与 IDE 预设 Bundle ID 静态小写列表
+const L2_BUNDLE_IDS_LOWER: &[&str] = &[
+    "com.apple.terminal",
+    "com.googlecode.iterm2",
+    "com.mitchellh.ghostty",
+    "io.alacritty",
+    "net.kovidgoyal.kitty",
+    "org.wezfurlong.wezterm",
+    "com.github.wez.wezterm",
+    "dev.warp.warp-stable",
+    "com.microsoft.vscode",
+    "com.sublimetext.4",
+    "com.jetbrains.intellij",
+];
+
+/// L2 会话终端与 IDE 预设应用名静态小写列表
+const L2_NAMES_LOWER: &[&str] = &[
+    "terminal",
+    "终端",
+    "iterm2",
+    "ghostty",
+    "alacritty",
+    "kitty",
+    "wezterm-gui",
+    "warp",
+    "code",
+    "visual studio code",
+];
+
+/// L3 常驻基础设施与效率工具预设 Bundle ID 静态小写列表
+const L3_BUNDLE_IDS_LOWER: &[&str] = &[
+    "com.raycast.macos",
+    "com.runningwithcrayons.alfred",
+    "com.knollsoft.rectangle",
+    "com.lwouis.alt-tab-macos",
+    "com.sogou.inputmethod.sogou",
+    "im.rime.inputmethod.squirrel",
+    "com.apple.inputmethod.scim",
+    "com.exelban.stats",
+    "com.surteesstudios.bartender",
+];
+
+/// L3 常驻基础设施与效率工具预设应用名静态小写列表
+const L3_NAMES_LOWER: &[&str] = &[
+    "raycast",
+    "alfred",
+    "rectangle",
+    "alttab",
+    "stats",
+    "bartender",
+];
+
+/// 原子写入配置文件：先写入同目录唯一临时文件并 sync_all，再 rename 覆盖目标路径
+/// 安全校验：若目标路径已存在且为符号链接 (symlink)，拒绝覆盖以防符号链接劫持攻击
+fn atomic_write_config(target_path: &Path, content: &str) -> io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(target_path) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Refusing to overwrite symlinked configuration file",
+            ));
+        }
+    }
+
+    let parent = target_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid configuration file path without parent directory",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{}.tmp.{}.{}", file_name, pid, nanos));
+
+    let write_res = (|| -> io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    Ok(())
+}
 
 /// 四级白名单分级定义
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,29 +244,30 @@ pub struct WhitelistSection {
 }
 
 /// 白名单矩阵管理器
+/// 内部统一存储预归一化的小写 ASCII 键集，使 check_protection 具备 O(1) 哈希查询性能且支持大小写无关匹配
 pub struct WhitelistManager {
-    // L1: 系统核心层
-    l1_bundle_ids: HashSet<String>,
-    l1_names: HashSet<String>,
+    // L1: 系统核心层 (静态只读引用集合)
+    l1_bundle_ids_lower: HashSet<&'static str>,
+    l1_names_lower: HashSet<&'static str>,
 
     // L2: 会话终端与编辑器
     l2_pids: HashSet<i32>,
-    l2_bundle_ids: HashSet<String>,
-    l2_names: HashSet<String>,
+    l2_bundle_ids_lower: HashSet<&'static str>,
+    l2_names_lower: HashSet<&'static str>,
 
     // L3: 基础设施与输入法
-    l3_bundle_ids: HashSet<String>,
-    l3_names: HashSet<String>,
+    l3_bundle_ids_lower: HashSet<&'static str>,
+    l3_names_lower: HashSet<&'static str>,
 
-    // L4: 用户配置文件
-    l4_user_bundle_ids: HashSet<String>,
-    l4_user_names: HashSet<String>,
+    // L4: 用户配置文件 (统一存小写以实现 O(1) 大小写不敏感匹配)
+    l4_user_bundle_ids_lower: HashSet<String>,
+    l4_user_names_lower: HashSet<String>,
 
-    // L4: CLI 命令行临时指定
-    cli_keep_rules: HashSet<String>,
+    // L4: CLI 命令行临时指定 (统一存小写)
+    cli_keep_rules_lower: HashSet<String>,
 
-    // 禁用规则集合 (涵盖对 Core 预设的禁用与移除)
-    disabled_rules: HashSet<String>,
+    // 禁用规则集合 (统一存小写，涵盖对 Core 预设的禁用与移除)
+    disabled_rules_lower: HashSet<String>,
 
     pub loaded_config_path: Option<PathBuf>,
 }
@@ -125,111 +279,76 @@ impl WhitelistManager {
     ) -> (Self, TaskCleanerConfig) {
         let (config, config_path) = Self::load_config(custom_config_path);
 
-        // 初始化 L1: 系统核心层
-        let mut l1_bundle_ids = HashSet::new();
-        l1_bundle_ids.insert("com.apple.finder".to_string());
-        l1_bundle_ids.insert("com.apple.dock".to_string());
-        l1_bundle_ids.insert("com.apple.WindowManager".to_string());
-        l1_bundle_ids.insert("com.apple.systemuiserver".to_string());
-        l1_bundle_ids.insert("com.apple.controlcenter".to_string());
-        l1_bundle_ids.insert("com.apple.notificationcenterui".to_string());
-        l1_bundle_ids.insert("com.apple.loginwindow".to_string());
+        // 初始化 L1/L2/L3 预设集合 (零 String 堆分配，直接引用静态小写常量)
+        let l1_bundle_ids_lower: HashSet<&'static str> =
+            L1_BUNDLE_IDS_LOWER.iter().copied().collect();
+        let l1_names_lower: HashSet<&'static str> = L1_NAMES_LOWER.iter().copied().collect();
 
-        let mut l1_names = HashSet::new();
-        l1_names.insert("Finder".to_string());
-        l1_names.insert("访达".to_string());
-        l1_names.insert("Dock".to_string());
-        l1_names.insert("WindowServer".to_string());
-
-        // 初始化 L2: 会话终端与 IDE 保护 (包含全部祖先进程会话链路)
         let l2_pids = crate::signal::get_caller_lineage();
+        let l2_bundle_ids_lower: HashSet<&'static str> =
+            L2_BUNDLE_IDS_LOWER.iter().copied().collect();
+        let l2_names_lower: HashSet<&'static str> = L2_NAMES_LOWER.iter().copied().collect();
 
-        let mut l2_bundle_ids = HashSet::new();
-        l2_bundle_ids.insert("com.apple.Terminal".to_string());
-        l2_bundle_ids.insert("com.googlecode.iterm2".to_string());
-        l2_bundle_ids.insert("com.mitchellh.ghostty".to_string());
-        l2_bundle_ids.insert("io.alacritty".to_string());
-        l2_bundle_ids.insert("net.kovidgoyal.kitty".to_string());
-        l2_bundle_ids.insert("org.wezfurlong.wezterm".to_string());
-        l2_bundle_ids.insert("com.github.wez.wezterm".to_string());
-        l2_bundle_ids.insert("dev.warp.Warp-Stable".to_string());
-        l2_bundle_ids.insert("com.microsoft.VSCode".to_string());
-        l2_bundle_ids.insert("com.sublimetext.4".to_string());
-        l2_bundle_ids.insert("com.jetbrains.intellij".to_string());
+        let l3_bundle_ids_lower: HashSet<&'static str> =
+            L3_BUNDLE_IDS_LOWER.iter().copied().collect();
+        let l3_names_lower: HashSet<&'static str> = L3_NAMES_LOWER.iter().copied().collect();
 
-        let mut l2_names = HashSet::new();
-        l2_names.insert("Terminal".to_string());
-        l2_names.insert("终端".to_string());
-        l2_names.insert("iTerm2".to_string());
-        l2_names.insert("Ghostty".to_string());
-        l2_names.insert("Alacritty".to_string());
-        l2_names.insert("kitty".to_string());
-        l2_names.insert("wezterm-gui".to_string());
-        l2_names.insert("Warp".to_string());
-        l2_names.insert("Code".to_string());
-        l2_names.insert("Visual Studio Code".to_string());
 
-        // 初始化 L3: 基础设施与效率工具
-        let mut l3_bundle_ids = HashSet::new();
-        l3_bundle_ids.insert("com.raycast.macos".to_string());
-        l3_bundle_ids.insert("com.runningwithcrayons.Alfred".to_string());
-        l3_bundle_ids.insert("com.knollsoft.Rectangle".to_string());
-        l3_bundle_ids.insert("com.lwouis.alt-tab-macos".to_string());
-        l3_bundle_ids.insert("com.sogou.inputmethod.sogou".to_string());
-        l3_bundle_ids.insert("im.rime.inputmethod.Squirrel".to_string());
-        l3_bundle_ids.insert("com.apple.inputmethod.SCIM".to_string());
-        l3_bundle_ids.insert("com.exelban.Stats".to_string());
-        l3_bundle_ids.insert("com.surteesstudios.Bartender".to_string());
-
-        let mut l3_names = HashSet::new();
-        l3_names.insert("Raycast".to_string());
-        l3_names.insert("Alfred".to_string());
-        l3_names.insert("Rectangle".to_string());
-        l3_names.insert("AltTab".to_string());
-        l3_names.insert("Stats".to_string());
-        l3_names.insert("Bartender".to_string());
-
-        // 初始化 L4: 用户配置白名单
-        let mut l4_user_bundle_ids = HashSet::new();
-        let mut l4_user_names = HashSet::new();
+        // 初始化 L4: 用户配置白名单 (归一化为 ASCII 小写)
+        let mut l4_user_bundle_ids_lower =
+            HashSet::with_capacity(config.whitelist.bundle_ids.len());
         for bid in &config.whitelist.bundle_ids {
-            l4_user_bundle_ids.insert(bid.trim().to_string());
+            let trimmed = bid.trim();
+            if !trimmed.is_empty() {
+                l4_user_bundle_ids_lower.insert(trimmed.to_ascii_lowercase());
+            }
         }
+
+        let mut l4_user_names_lower = HashSet::with_capacity(config.whitelist.names.len());
         for name in &config.whitelist.names {
-            l4_user_names.insert(name.trim().to_string());
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                l4_user_names_lower.insert(trimmed.to_ascii_lowercase());
+            }
         }
 
         // 初始化 L4: 命令行临时参数 (-k / --keep)
-        let mut cli_keep_rules = HashSet::new();
+        let mut cli_keep_rules_lower = HashSet::with_capacity(cli_keeps.len());
         for rule in cli_keeps {
-            cli_keep_rules.insert(rule.trim().to_string());
+            let trimmed = rule.trim();
+            if !trimmed.is_empty() {
+                cli_keep_rules_lower.insert(trimmed.to_ascii_lowercase());
+            }
         }
 
         // 初始化禁用规则集合 (用户显式移除的规则，含 Core 预设)
-        let mut disabled_rules = HashSet::new();
+        let mut disabled_rules_lower =
+            HashSet::with_capacity(config.whitelist.disabled_rules.len());
         for rule in &config.whitelist.disabled_rules {
-            disabled_rules.insert(rule.trim().to_string());
+            let trimmed = rule.trim();
+            if !trimmed.is_empty() && !Self::is_critical_system_daemon(trimmed) {
+                disabled_rules_lower.insert(trimmed.to_ascii_lowercase());
+            }
         }
 
         let manager = Self {
-            l1_bundle_ids,
-            l1_names,
+            l1_bundle_ids_lower,
+            l1_names_lower,
             l2_pids,
-            l2_bundle_ids,
-            l2_names,
-            l3_bundle_ids,
-            l3_names,
-            l4_user_bundle_ids,
-            l4_user_names,
-            cli_keep_rules,
-            disabled_rules,
+            l2_bundle_ids_lower,
+            l2_names_lower,
+            l3_bundle_ids_lower,
+            l3_names_lower,
+            l4_user_bundle_ids_lower,
+            l4_user_names_lower,
+            cli_keep_rules_lower,
+            disabled_rules_lower,
             loaded_config_path: config_path,
         };
 
         (manager, config)
     }
 
-    /// 判定目标是否被四级白名单拦截并给出具体理由
     /// 判定目标是否被四级白名单拦截并给出具体理由 (默认中文，保留向后兼容)
     pub fn check_protection(&self, app: &AppTarget) -> Option<WhitelistMatch> {
         self.check_protection_with_lang(app, crate::i18n::Language::ZhHans)
@@ -241,7 +360,10 @@ impl WhitelistManager {
         app: &AppTarget,
         lang: crate::i18n::Language,
     ) -> Option<WhitelistMatch> {
-        let is_zh = matches!(lang, crate::i18n::Language::ZhHans | crate::i18n::Language::ZhHant);
+        let is_zh = matches!(
+            lang,
+            crate::i18n::Language::ZhHans | crate::i18n::Language::ZhHant
+        );
 
         // 1. 检查 L2 PID 自身与祖先会话链路保护 (不可协商，避免误伤调用者会话及其宿主环境)
         if self.l2_pids.contains(&app.pid) {
@@ -258,21 +380,24 @@ impl WhitelistManager {
             });
         }
 
+        let bid_lower = app.bundle_id.trim().to_ascii_lowercase();
+        let name_lower = app.name.trim().to_ascii_lowercase();
+
         // 2. 检查禁用名单 (支持用户移除预设的白名单规则，如终端、输入法或访达)
         // 底层关键守护进程（Dock, WindowServer 等）禁止被禁用
-        if !Self::is_critical_system_daemon(&app.bundle_id) && !Self::is_critical_system_daemon(&app.name) {
-            if self.disabled_rules.contains(&app.bundle_id)
-                || self.disabled_rules.contains(&app.name)
-                || self.disabled_rules.iter().any(|r| {
-                    app.name.eq_ignore_ascii_case(r) || app.bundle_id.eq_ignore_ascii_case(r)
-                })
+        if !self.disabled_rules_lower.is_empty()
+            && !Self::is_critical_system_daemon(&app.bundle_id)
+            && !Self::is_critical_system_daemon(&app.name)
+        {
+            if (!bid_lower.is_empty() && self.disabled_rules_lower.contains(&bid_lower))
+                || (!name_lower.is_empty() && self.disabled_rules_lower.contains(&name_lower))
             {
                 return None;
             }
         }
 
-        // 3. 检查 L1 系统核心层
-        if self.l1_bundle_ids.contains(&app.bundle_id) {
+        // 3. 检查 L1 系统核心层 (O(1) lookup)
+        if !bid_lower.is_empty() && self.l1_bundle_ids_lower.contains(bid_lower.as_str()) {
             let tier = WhitelistTier::L1CoreOs;
             return Some(WhitelistMatch {
                 tier,
@@ -285,7 +410,7 @@ impl WhitelistManager {
                 },
             });
         }
-        if self.l1_names.contains(&app.name) {
+        if !name_lower.is_empty() && self.l1_names_lower.contains(name_lower.as_str()) {
             let tier = WhitelistTier::L1CoreOs;
             return Some(WhitelistMatch {
                 tier,
@@ -299,8 +424,8 @@ impl WhitelistManager {
             });
         }
 
-        // 4. 检查 L2 会话终端与编辑器
-        if self.l2_bundle_ids.contains(&app.bundle_id) {
+        // 4. 检查 L2 会话终端与编辑器 (O(1) lookup)
+        if !bid_lower.is_empty() && self.l2_bundle_ids_lower.contains(bid_lower.as_str()) {
             let tier = WhitelistTier::L2ContextShell;
             return Some(WhitelistMatch {
                 tier,
@@ -313,7 +438,7 @@ impl WhitelistManager {
                 },
             });
         }
-        if self.l2_names.contains(&app.name) {
+        if !name_lower.is_empty() && self.l2_names_lower.contains(name_lower.as_str()) {
             let tier = WhitelistTier::L2ContextShell;
             return Some(WhitelistMatch {
                 tier,
@@ -327,8 +452,8 @@ impl WhitelistManager {
             });
         }
 
-        // 5. 检查 L3 基础设施与效率工具
-        if self.l3_bundle_ids.contains(&app.bundle_id) {
+        // 5. 检查 L3 基础设施与效率工具 (O(1) lookup)
+        if !bid_lower.is_empty() && self.l3_bundle_ids_lower.contains(bid_lower.as_str()) {
             let tier = WhitelistTier::L3PersistentUtilities;
             return Some(WhitelistMatch {
                 tier,
@@ -341,7 +466,7 @@ impl WhitelistManager {
                 },
             });
         }
-        if self.l3_names.contains(&app.name) {
+        if !name_lower.is_empty() && self.l3_names_lower.contains(name_lower.as_str()) {
             let tier = WhitelistTier::L3PersistentUtilities;
             return Some(WhitelistMatch {
                 tier,
@@ -355,12 +480,9 @@ impl WhitelistManager {
             });
         }
 
-        // 6. 检查 L4 命令行临时保留 (-k / --keep)
-        if self.cli_keep_rules.contains(&app.bundle_id)
-            || self.cli_keep_rules.contains(&app.name)
-            || self.cli_keep_rules.iter().any(|r| {
-                app.name.eq_ignore_ascii_case(r) || app.bundle_id.eq_ignore_ascii_case(r)
-            })
+        // 6. 检查 L4 命令行临时保留 (-k / --keep) (O(1) lookup)
+        if (!bid_lower.is_empty() && self.cli_keep_rules_lower.contains(&bid_lower))
+            || (!name_lower.is_empty() && self.cli_keep_rules_lower.contains(&name_lower))
         {
             let tier = WhitelistTier::L4CliOverride;
             return Some(WhitelistMatch {
@@ -375,8 +497,8 @@ impl WhitelistManager {
             });
         }
 
-        // 7. 检查 L4 用户配置文件白名单
-        if self.l4_user_bundle_ids.contains(&app.bundle_id) {
+        // 7. 检查 L4 用户配置文件白名单 (O(1) lookup)
+        if !bid_lower.is_empty() && self.l4_user_bundle_ids_lower.contains(&bid_lower) {
             let tier = WhitelistTier::L4UserConfig;
             return Some(WhitelistMatch {
                 tier,
@@ -389,12 +511,7 @@ impl WhitelistManager {
                 },
             });
         }
-        if self.l4_user_names.contains(&app.name)
-            || self
-                .l4_user_names
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(&app.name))
-        {
+        if !name_lower.is_empty() && self.l4_user_names_lower.contains(&name_lower) {
             let tier = WhitelistTier::L4UserConfig;
             return Some(WhitelistMatch {
                 tier,
@@ -413,12 +530,13 @@ impl WhitelistManager {
 
     /// 获取默认配置文件路径: 优先 ~/.config/mtc/config.toml，兼容回退 ~/.config/taskcleaner/config.toml
     pub fn default_config_path() -> Option<PathBuf> {
-        let home = std::env::var("HOME").ok()?;
-        let mtc_path = PathBuf::from(&home).join(".config/mtc/config.toml");
+        let home = std::env::var_os("HOME")?;
+        let home_path = PathBuf::from(home);
+        let mtc_path = home_path.join(".config/mtc/config.toml");
         if mtc_path.exists() {
             return Some(mtc_path);
         }
-        let legacy_path = PathBuf::from(&home).join(".config/taskcleaner/config.toml");
+        let legacy_path = home_path.join(".config/taskcleaner/config.toml");
         if legacy_path.exists() {
             return Some(legacy_path);
         }
@@ -428,67 +546,55 @@ impl WhitelistManager {
     /// 判定指定标识符是否属于底层硬核系统守护进程（如 WindowServer, loginwindow, Dock 等）
     /// 这类进程直接维系系统会话与窗口合成器，绝对不可被终止或移出保护名单。
     /// （注意：Finder 属于常规 GUI 文件管理器，支持原生 AppKit 安全退出，不在此禁制内）
+    #[inline]
     pub fn is_critical_system_daemon(identifier: &str) -> bool {
         let trimmed = identifier.trim();
-        let daemon_bundles = [
-            "com.apple.dock",
-            "com.apple.WindowManager",
-            "com.apple.systemuiserver",
-            "com.apple.controlcenter",
-            "com.apple.notificationcenterui",
-            "com.apple.loginwindow",
-        ];
-        let daemon_names = [
-            "Dock",
-            "WindowServer",
-            "SystemUIServer",
-            "ControlCenter",
-            "NotificationCenter",
-            "loginwindow",
-        ];
-        daemon_bundles.iter().any(|b| b.eq_ignore_ascii_case(trimmed))
-            || daemon_names.iter().any(|n| n.eq_ignore_ascii_case(trimmed))
+        if trimmed.is_empty() {
+            return false;
+        }
+        CRITICAL_DAEMON_BUNDLE_IDS
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(trimmed))
+            || CRITICAL_DAEMON_NAMES
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(trimmed))
     }
 
     /// 判定指定标识符（Bundle ID 或应用名）是否属于 L1 系统核心默认保护范围（包含 Finder、Dock 等）
+    #[inline]
     pub fn is_l1_core_os(identifier: &str) -> bool {
         let trimmed = identifier.trim();
-        let l1_bundles = [
-            "com.apple.finder",
-            "com.apple.dock",
-            "com.apple.WindowManager",
-            "com.apple.systemuiserver",
-            "com.apple.controlcenter",
-            "com.apple.notificationcenterui",
-            "com.apple.loginwindow",
-        ];
-        let l1_names = [
-            "Finder",
-            "访达",
-            "Dock",
-            "WindowServer",
-            "SystemUIServer",
-            "ControlCenter",
-            "NotificationCenter",
-            "loginwindow",
-        ];
-        l1_bundles.iter().any(|b| b.eq_ignore_ascii_case(trimmed))
-            || l1_names.iter().any(|n| n.eq_ignore_ascii_case(trimmed))
+        if trimmed.is_empty() {
+            return false;
+        }
+        L1_BUNDLE_IDS_LOWER
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(trimmed))
+            || L1_NAMES_LOWER
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(trimmed))
     }
 
     /// 从文件加载配置，若文件不存在则返回默认空配置
+    /// 安全约束：限制读取大小上限 (1 MiB) 防止异常超大文件导致内存耗尽 (DoS)
     pub fn load_config(custom_path: Option<&Path>) -> (TaskCleanerConfig, Option<PathBuf>) {
+        const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
         let path = custom_path
             .map(|p| p.to_path_buf())
             .or_else(Self::default_config_path);
 
         if let Some(ref p) = path {
-            if p.exists() {
-                if let Ok(content) = fs::read_to_string(p) {
-                    if let Ok(mut config) = toml::from_str::<TaskCleanerConfig>(&content) {
-                        // 强制过滤任何试图禁用底层关键守护进程的规则（允许禁用 Finder）
-                        config.whitelist.disabled_rules.retain(|r| !Self::is_critical_system_daemon(r));
-                        return (config, Some(p.clone()));
+            if let Ok(meta) = fs::metadata(p) {
+                if meta.is_file() && meta.len() <= MAX_CONFIG_BYTES {
+                    if let Ok(content) = fs::read_to_string(p) {
+                        if let Ok(mut config) = toml::from_str::<TaskCleanerConfig>(&content) {
+                            // 强制过滤任何试图禁用底层关键守护进程的规则（允许禁用 Finder）
+                            config
+                                .whitelist
+                                .disabled_rules
+                                .retain(|r| !Self::is_critical_system_daemon(r));
+                            return (config, Some(p.clone()));
+                        }
                     }
                 }
             }
@@ -503,10 +609,6 @@ impl WhitelistManager {
             .map(|p| p.to_path_buf())
             .or_else(Self::default_config_path)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法定位用户 HOME 目录"))?;
-
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
 
         let template = r#"# macOS Task Cleaner (mtc) 配置文件
 # 文件位置: ~/.config/mtc/config.toml (或 ~/.config/taskcleaner/config.toml)
@@ -536,7 +638,7 @@ names = [
 ]
 "#;
 
-        fs::write(&path, template)?;
+        atomic_write_config(&path, template)?;
         Ok(path)
     }
 
@@ -563,7 +665,10 @@ names = [
         for bid in bundle_ids {
             let trimmed = bid.trim();
             if !trimmed.is_empty() {
-                config.whitelist.disabled_rules.retain(|d| !d.eq_ignore_ascii_case(trimmed));
+                config
+                    .whitelist
+                    .disabled_rules
+                    .retain(|d| !d.eq_ignore_ascii_case(trimmed));
                 if !config
                     .whitelist
                     .bundle_ids
@@ -579,7 +684,10 @@ names = [
         for name in names {
             let trimmed = name.trim();
             if !trimmed.is_empty() {
-                config.whitelist.disabled_rules.retain(|d| !d.eq_ignore_ascii_case(trimmed));
+                config
+                    .whitelist
+                    .disabled_rules
+                    .retain(|d| !d.eq_ignore_ascii_case(trimmed));
                 if !config
                     .whitelist
                     .names
@@ -595,7 +703,7 @@ names = [
         if added_count > 0 {
             let new_content = toml::to_string_pretty(&config)
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-            fs::write(&path, new_content)?;
+            atomic_write_config(&path, &new_content)?;
         }
 
         Ok((path, added_count))
@@ -625,7 +733,10 @@ names = [
         if Self::is_critical_system_daemon(trimmed) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("系统底层守护服务 ({}) 属于核心常驻体系，禁止从白名单移除", trimmed),
+                format!(
+                    "系统底层守护服务 ({}) 属于核心常驻体系，禁止从白名单移除",
+                    trimmed
+                ),
             ));
         }
 
@@ -644,18 +755,29 @@ names = [
         let mut modified = false;
 
         let initial_b_len = config.whitelist.bundle_ids.len();
-        config.whitelist.bundle_ids.retain(|b| !b.eq_ignore_ascii_case(trimmed));
+        config
+            .whitelist
+            .bundle_ids
+            .retain(|b| !b.eq_ignore_ascii_case(trimmed));
         if config.whitelist.bundle_ids.len() != initial_b_len {
             modified = true;
         }
 
         let initial_n_len = config.whitelist.names.len();
-        config.whitelist.names.retain(|n| !n.eq_ignore_ascii_case(trimmed));
+        config
+            .whitelist
+            .names
+            .retain(|n| !n.eq_ignore_ascii_case(trimmed));
         if config.whitelist.names.len() != initial_n_len {
             modified = true;
         }
 
-        if !config.whitelist.disabled_rules.iter().any(|d| d.eq_ignore_ascii_case(trimmed)) {
+        if !config
+            .whitelist
+            .disabled_rules
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(trimmed))
+        {
             config.whitelist.disabled_rules.push(trimmed.to_string());
             modified = true;
         }
@@ -663,7 +785,7 @@ names = [
         if modified {
             let new_content = toml::to_string_pretty(&config)
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-            fs::write(&path, new_content)?;
+            atomic_write_config(&path, &new_content)?;
         }
 
         Ok((path, modified))
@@ -697,7 +819,7 @@ names = [
         if is_modified {
             let new_content = toml::to_string_pretty(&config)
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-            fs::write(&path, new_content)?;
+            atomic_write_config(&path, &new_content)?;
         }
 
         Ok((path, is_modified))
@@ -721,6 +843,16 @@ mod tests {
         assert!(res.is_some());
         let matched = res.unwrap();
         assert_eq!(matched.tier, WhitelistTier::L1CoreOs);
+
+        // 验证仅凭名称匹配的系统核心守护进程 (例如无 bundle_id 的 SystemUIServer)
+        let sys_ui = AppTarget {
+            pid: 105,
+            name: "SystemUIServer".to_string(),
+            bundle_id: String::new(),
+        };
+        let res_ui = manager.check_protection(&sys_ui);
+        assert!(res_ui.is_some());
+        assert_eq!(res_ui.unwrap().tier, WhitelistTier::L1CoreOs);
     }
 
     #[test]
@@ -805,13 +937,15 @@ mod tests {
         let config_path = temp_dir.join("test_config.toml");
 
         // 第一次添加 Bundle ID
-        let res1 = WhitelistManager::add_identifier_to_config(Some(&config_path), "com.spotify.client");
+        let res1 =
+            WhitelistManager::add_identifier_to_config(Some(&config_path), "com.spotify.client");
         assert!(res1.is_ok());
         let (_, is_new1) = res1.unwrap();
         assert!(is_new1);
 
         // 重复添加同一个 Bundle ID 应返回 false (已存在)
-        let res2 = WhitelistManager::add_identifier_to_config(Some(&config_path), "com.spotify.client");
+        let res2 =
+            WhitelistManager::add_identifier_to_config(Some(&config_path), "com.spotify.client");
         assert!(res2.is_ok());
         let (_, is_new2) = res2.unwrap();
         assert!(!is_new2);
@@ -824,11 +958,17 @@ mod tests {
 
         // 验证加载
         let (config, _) = WhitelistManager::load_config(Some(&config_path));
-        assert!(config.whitelist.bundle_ids.contains(&"com.spotify.client".to_string()));
+        assert!(config
+            .whitelist
+            .bundle_ids
+            .contains(&"com.spotify.client".to_string()));
         assert!(config.whitelist.names.contains(&"网易云音乐".to_string()));
 
         // 测试移除预设 (例如禁用 Ghostty)
-        let res_remove = WhitelistManager::remove_identifier_from_config(Some(&config_path), "com.mitchellh.ghostty");
+        let res_remove = WhitelistManager::remove_identifier_from_config(
+            Some(&config_path),
+            "com.mitchellh.ghostty",
+        );
         assert!(res_remove.is_ok());
 
         // 验证加载后 Ghostty 是否被解除保护
@@ -852,10 +992,16 @@ mod tests {
         // Dock 是关键底层守护进程，禁止移除
         let res_dock = WhitelistManager::remove_identifier_from_config(Some(&config_path), "Dock");
         assert!(res_dock.is_err());
-        assert_eq!(res_dock.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            res_dock.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
 
         // Finder 允许被移除（进入 disabled_rules）
-        let res_finder = WhitelistManager::remove_identifier_from_config(Some(&config_path), "com.apple.finder");
+        let res_finder = WhitelistManager::remove_identifier_from_config(
+            Some(&config_path),
+            "com.apple.finder",
+        );
         assert!(res_finder.is_ok());
 
         // 验证加载后 Finder 变为非受保护目标
@@ -869,4 +1015,27 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(temp_dir);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlink_config_overwrite_rejected() {
+        let temp_dir = std::env::temp_dir().join(format!("tc_sym_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let real_file = temp_dir.join("real_target.toml");
+        let symlink_path = temp_dir.join("symlink_config.toml");
+
+        std::fs::write(&real_file, "# original\n").unwrap();
+        std::os::unix::fs::symlink(&real_file, &symlink_path).unwrap();
+
+        let res = WhitelistManager::generate_default_config_file(Some(&symlink_path));
+        assert!(res.is_err());
+        assert_eq!(
+            res.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
 }
+
+

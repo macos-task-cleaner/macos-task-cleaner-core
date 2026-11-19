@@ -35,58 +35,70 @@ pub enum Language {
 
 impl Language {
     /// 从语言标识符 (形如 "zh-CN", "en_US", "ja", "zh-Hans") 解析 Language
+    /// 零堆内存分配实现：在栈上完成前缀归一化匹配
     pub fn from_locale_str(s: &str) -> Self {
-        let s = s.to_lowercase().replace('_', "-");
-        if s.starts_with("zh-hant")
-            || s.starts_with("zh-tw")
-            || s.starts_with("zh-hk")
-            || s.starts_with("zh-mo")
-            || s.starts_with("zh-cht")
+        let trimmed = s.trim();
+        let mut buf = [0u8; 16];
+        let len = trimmed.len().min(buf.len());
+        for (i, b) in trimmed.as_bytes()[..len].iter().enumerate() {
+            buf[i] = if *b == b'_' {
+                b'-'
+            } else {
+                b.to_ascii_lowercase()
+            };
+        }
+        let prefix = &buf[..len];
+
+        if prefix.starts_with(b"zh-hant")
+            || prefix.starts_with(b"zh-tw")
+            || prefix.starts_with(b"zh-hk")
+            || prefix.starts_with(b"zh-mo")
+            || prefix.starts_with(b"zh-cht")
         {
             Self::ZhHant
-        } else if s.starts_with("zh") {
+        } else if prefix.starts_with(b"zh") {
             Self::ZhHans
-        } else if s.starts_with("ja") {
+        } else if prefix.starts_with(b"ja") {
             Self::Ja
-        } else if s.starts_with("ko") {
+        } else if prefix.starts_with(b"ko") {
             Self::Ko
-        } else if s.starts_with("fr") {
+        } else if prefix.starts_with(b"fr") {
             Self::Fr
-        } else if s.starts_with("de") {
+        } else if prefix.starts_with(b"de") {
             Self::De
-        } else if s.starts_with("es") {
+        } else if prefix.starts_with(b"es") {
             Self::Es
-        } else if s.starts_with("pt") {
+        } else if prefix.starts_with(b"pt") {
             Self::Pt
-        } else if s.starts_with("it") {
+        } else if prefix.starts_with(b"it") {
             Self::It
-        } else if s.starts_with("ru") {
+        } else if prefix.starts_with(b"ru") {
             Self::Ru
-        } else if s.starts_with("nl") {
+        } else if prefix.starts_with(b"nl") {
             Self::Nl
-        } else if s.starts_with("pl") {
+        } else if prefix.starts_with(b"pl") {
             Self::Pl
-        } else if s.starts_with("tr") {
+        } else if prefix.starts_with(b"tr") {
             Self::Tr
-        } else if s.starts_with("ar") {
+        } else if prefix.starts_with(b"ar") {
             Self::Ar
-        } else if s.starts_with("th") {
+        } else if prefix.starts_with(b"th") {
             Self::Th
-        } else if s.starts_with("vi") {
+        } else if prefix.starts_with(b"vi") {
             Self::Vi
-        } else if s.starts_with("id") {
+        } else if prefix.starts_with(b"id") {
             Self::Id
-        } else if s.starts_with("sv") {
+        } else if prefix.starts_with(b"sv") {
             Self::Sv
-        } else if s.starts_with("da") {
+        } else if prefix.starts_with(b"da") {
             Self::Da
-        } else if s.starts_with("nb") || s.starts_with("no") {
+        } else if prefix.starts_with(b"nb") || prefix.starts_with(b"no") {
             Self::Nb
-        } else if s.starts_with("fi") {
+        } else if prefix.starts_with(b"fi") {
             Self::Fi
-        } else if s.starts_with("cs") {
+        } else if prefix.starts_with(b"cs") {
             Self::Cs
-        } else if s.starts_with("uk") {
+        } else if prefix.starts_with(b"uk") {
             Self::Uk
         } else {
             Self::En
@@ -94,38 +106,47 @@ impl Language {
     }
 
     /// 自动检测系统/终端当前语言偏好 (优先遵循终端 LC_ALL/LC_MESSAGES/LANG 环境变量，其次回退至 macOS 全局 AppleLanguages)
+    /// 采用 OnceLock 缓存避免重复 fork `/usr/bin/defaults` 子进程
     pub fn detect_system() -> Self {
-        // 1. 优先检查终端环境变量 (LC_ALL -> LC_MESSAGES -> LANG)
-        if let Ok(lang) = std::env::var("LC_ALL")
-            .or_else(|_| std::env::var("LC_MESSAGES"))
-            .or_else(|_| std::env::var("LANG"))
-        {
-            let trimmed = lang.trim();
-            if !trimmed.is_empty() && trimmed != "C" && trimmed != "POSIX" {
-                return Self::from_locale_str(trimmed);
-            }
-        }
-
-        // 2. 回退从 macOS defaults read -g AppleLanguages 读取系统全局偏好
-        if let Ok(output) = std::process::Command::new("/usr/bin/defaults")
-            .args(["read", "-g", "AppleLanguages"])
-            .output()
-        {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                for line in text.lines() {
-                    let trimmed = line.trim().trim_matches(|c| {
-                        c == '(' || c == ')' || c == ',' || c == '"' || c == ' '
-                    });
-                    if !trimmed.is_empty() && !trimmed.starts_with('(') {
+        static CACHED_LANG: std::sync::OnceLock<Language> = std::sync::OnceLock::new();
+        *CACHED_LANG.get_or_init(|| {
+            // 1. 优先检查终端环境变量 (LC_ALL -> LC_MESSAGES -> LANG)
+            for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+                if let Ok(val) = std::env::var(key) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty()
+                        && !trimmed.eq_ignore_ascii_case("C")
+                        && !trimmed.eq_ignore_ascii_case("POSIX")
+                        && !trimmed.eq_ignore_ascii_case("C.UTF-8")
+                    {
                         return Self::from_locale_str(trimmed);
                     }
                 }
             }
-        }
 
-        Self::En
+            // 2. 回退从 macOS defaults read -g AppleLanguages 读取系统全局偏好
+            #[cfg(target_os = "macos")]
+            if let Ok(output) = std::process::Command::new("/usr/bin/defaults")
+                .args(["read", "-g", "AppleLanguages"])
+                .output()
+            {
+                if output.status.success() {
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    for line in text.lines() {
+                        let trimmed = line.trim().trim_matches(|c| {
+                            c == '(' || c == ')' || c == ',' || c == '"' || c == ' '
+                        });
+                        if !trimmed.is_empty() && !trimmed.starts_with('(') {
+                            return Self::from_locale_str(trimmed);
+                        }
+                    }
+                }
+            }
+
+            Self::En
+        })
     }
+
 
     /// 获取 BCP-47 标准语言代码
     pub fn code(&self) -> &'static str {
