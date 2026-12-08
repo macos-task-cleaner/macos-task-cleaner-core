@@ -7,7 +7,7 @@
 <p align="left">
   <a href="https://apple.com/macos"><img src="https://img.shields.io/badge/Platform-macOS%2013%2B-000000?logo=apple&logoColor=white" alt="Platform: macOS 13+" /></a>
   <img src="https://img.shields.io/badge/Architecture-Apple%20Silicon%20%7C%20AMD64-blue" alt="Architecture: Apple Silicon | AMD64" />
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Engine-Rust%201.75%2B-dea584?logo=rust&logoColor=white" alt="Engine: Rust 1.75+" /></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Engine-Rust%201.88%2B-dea584?logo=rust&logoColor=white" alt="Engine: Rust 1.88+" /></a>
   <a href="https://swift.org/"><img src="https://img.shields.io/badge/UI-SwiftUI%20%7C%20AppKit-F05138?logo=swift&logoColor=white" alt="UI: SwiftUI | AppKit" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GNU%20AGPLv3-blue" alt="License: GNU AGPLv3" /></a>
   <a href="COMMERCIAL.md"><img src="https://img.shields.io/badge/Commercial-License%20Available-orange" alt="Commercial License Available" /></a>
@@ -88,7 +88,7 @@ open /Applications/TaskCleaner.app
 
 #### Building the CLI (`mtc`)
 
-Requires Rust toolchain (1.75+):
+Requires Rust toolchain (1.88+):
 
 ```bash
 git clone https://github.com/macos-task-cleaner/macos-task-cleaner-cli.git
@@ -208,6 +208,27 @@ To integrate the `macos-task-cleaner-core` engine directly into your own Rust pr
 [dependencies]
 macos-task-cleaner-core = { git = "https://github.com/macos-task-cleaner/macos-task-cleaner-core" }
 ```
+
+### Recommended v2 Engine API (`CleanerEngine`)
+
+```rust
+use macos_task_cleaner_core::{CleanerEngine, Language, TerminationMode};
+
+fn main() {
+    // 1. Initialize engine with auto-detected locale, config, and caller lineage
+    let engine = CleanerEngine::new(None, &[], Language::detect_system());
+
+    // 2. Build a read-only dry-run plan (scanned, protected L1-L4, and targets)
+    let plan = engine.plan();
+
+    // 3. Execute tiered termination (SIGTERM -> adaptive polling -> verified SIGKILL)
+    let options = engine.default_options(TerminationMode::Standard);
+    let outcome = engine.execute_plan(&plan, options);
+    println!("Cleaned {} processes", outcome.report.terminated_total());
+}
+```
+
+### v1.0 Functional Facade (Fully Supported)
 
 ```rust
 use std::time::Duration;

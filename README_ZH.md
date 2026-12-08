@@ -7,7 +7,7 @@
 <p align="left">
   <a href="https://apple.com/macos"><img src="https://img.shields.io/badge/平台-macOS%2013%2B-000000?logo=apple&logoColor=white" alt="平台: macOS 13+" /></a>
   <img src="https://img.shields.io/badge/架构-Apple%20Silicon%20%7C%20AMD64-blue" alt="架构: Apple Silicon | AMD64" />
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/底层引擎-Rust%201.75%2B-dea584?logo=rust&logoColor=white" alt="底层引擎: Rust 1.75+" /></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/底层引擎-Rust%201.88%2B-dea584?logo=rust&logoColor=white" alt="底层引擎: Rust 1.88+" /></a>
   <a href="https://swift.org/"><img src="https://img.shields.io/badge/界面开发-SwiftUI%20%7C%20AppKit-F05138?logo=swift&logoColor=white" alt="界面开发: SwiftUI | AppKit" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/开源协议-GNU%20AGPLv3-blue" alt="开源协议: GNU AGPLv3" /></a>
   <a href="COMMERCIAL.md"><img src="https://img.shields.io/badge/商业许可-可授权-orange" alt="商业许可: 可授权" /></a>
@@ -88,7 +88,7 @@ open /Applications/TaskCleaner.app
 
 #### 编译命令行工具 (`mtc`)
 
-要求已安装 Rust 工具链（1.75+）：
+要求已安装 Rust 工具链（1.88+）：
 
 ```bash
 git clone https://github.com/macos-task-cleaner/macos-task-cleaner-cli.git
@@ -208,6 +208,27 @@ names = [
 [dependencies]
 macos-task-cleaner-core = { git = "https://github.com/macos-task-cleaner/macos-task-cleaner-core" }
 ```
+
+### 推荐 v2 引擎接口 (`CleanerEngine`)
+
+```rust
+use macos_task_cleaner_core::{CleanerEngine, Language, TerminationMode};
+
+fn main() {
+    // 1. 初始化引擎（自动探测语言偏好、加载配置并解析调用者会话链路）
+    let engine = CleanerEngine::new(None, &[], Language::detect_system());
+
+    // 2. 生成只读预检计划（包含扫描清单、L1-L4 豁免项与待清理目标）
+    let plan = engine.plan();
+
+    // 3. 执行分级降级清理 (SIGTERM -> 自适应轮询 -> 进程指纹核验 SIGKILL)
+    let options = engine.default_options(TerminationMode::Standard);
+    let outcome = engine.execute_plan(&plan, options);
+    println!("清理完成: 成功结束 {} 个前台任务", outcome.report.terminated_total());
+}
+```
+
+### v1.0 函数式兼容接口 (持续保持向后兼容)
 
 ```rust
 use std::time::Duration;

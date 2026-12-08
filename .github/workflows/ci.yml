@@ -9,10 +9,14 @@ on:
     - cron: '0 2 * * 0'
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  check-and-test:
-    name: Test Core Engine (macOS)
-    runs-on: macos-14
+  macos:
+    name: Build & Test Core Engine (macOS 15)
+    runs-on: macos-15
 
     steps:
       - name: Checkout Core Repository
@@ -21,7 +25,14 @@ jobs:
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          components: clippy,rustfmt
           targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Check Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy Lint Check
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Cargo Check Multi-Architecture
         run: |
@@ -29,4 +40,28 @@ jobs:
           cargo check --target x86_64-apple-darwin --verbose
 
       - name: Cargo Test
+        run: cargo test --verbose
+
+      - name: Rustdoc Check
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps
+
+  linux:
+    name: Cross-Platform Engine Tests (Ubuntu)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Core Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Clippy Lint Check (Linux)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Cargo Test (Linux & Real Subprocess Lifecycle)
         run: cargo test --verbose
