@@ -44,10 +44,12 @@ pub fn get_proc_bsd_short_info(pid: i32) -> Option<ProcBsdShortInfo> {
         let mut info = ProcBsdShortInfo::default();
         let size = std::mem::size_of::<ProcBsdShortInfo>() as libc::c_int;
         let ret = unsafe {
+            // Pass `arg = 1` so XNU enables `findzomb = 1` (calls `proc_find_zombref`)
+            // and returns `SZOMB` records instead of `ESRCH` for unreaped zombie processes.
             libc::proc_pidinfo(
                 pid,
                 PROC_PIDT_SHORTBSDINFO,
-                0,
+                1,
                 (&raw mut info).cast::<libc::c_void>(),
                 size,
             )
@@ -70,10 +72,12 @@ fn get_proc_bsd_info(pid: i32) -> Option<libc::proc_bsdinfo> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     let ret = unsafe {
+        // Pass `arg = 1` so XNU enables `findzomb = 1` and reports `pbi_status == SZOMB`
+        // rather than failing with `ESRCH` and falling through to `kill(pid, 0) == 0`.
         libc::proc_pidinfo(
             pid,
             libc::PROC_PIDTBSDINFO,
-            0,
+            1,
             (&raw mut info).cast::<libc::c_void>(),
             size,
         )
